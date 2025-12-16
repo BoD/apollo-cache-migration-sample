@@ -89,7 +89,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 private suspend fun CacheManager.migrateFrom(legacyDatabase: SupportSQLiteDatabase) {
   accessCache { cache ->
     @OptIn(ExperimentalCoroutinesApi::class)
-    legacyDatabase.allRecordsFlow(50).chunked(50).collect { legacyRecords ->
+    legacyDatabase.allRecordsFlow().chunked(50).collect { legacyRecords ->
       cache.merge(
         records = legacyRecords.map { it.toRecord() },
         cacheHeaders = CacheHeaders.NONE,
@@ -99,40 +99,24 @@ private suspend fun CacheManager.migrateFrom(legacyDatabase: SupportSQLiteDataba
   }
 }
 
-private fun SupportSQLiteDatabase.allRecordsFlow(pageSize: Int): Flow<LegacyRecord> {
+private fun SupportSQLiteDatabase.allRecordsFlow(): Flow<LegacyRecord> {
   return flow {
-    var pageIndex = 0
-    while (true) {
-      val records = getRecordPage(pageSize = pageSize, pageIndex = pageIndex)
-      for (record in records) {
-        emit(record)
+    val cursor = query("SELECT key, record FROM records;", emptyArray())
+      .apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && this is AbstractWindowedCursor) {
+          window = CursorWindow(null, 4 * 1024 * 1024)
+        }
       }
-      if (records.size < pageSize) {
-        break
-      }
-      pageIndex++
-    }
-  }
-}
+    while (cursor.moveToNext()) {
+      val key = cursor.getString(0)!!
+      val recordJson = cursor.getString(1)!!
 
-private suspend fun SupportSQLiteDatabase.getRecordPage(pageSize: Int, pageIndex: Int): List<LegacyRecord> {
-  val cursor = query("SELECT key, record FROM records LIMIT $pageSize OFFSET ${pageSize * pageIndex};", emptyArray())
-    .apply {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && this is AbstractWindowedCursor) {
-        window = CursorWindow(null, 4 * 1024 * 1024)
-      }
+      @OptIn(ApolloInternal::class)
+      val record = JsonRecordSerializer.deserialize(key, recordJson)
+      emit(record)
     }
-  val records = mutableListOf<LegacyRecord>()
-  while (cursor.moveToNext()) {
-    val key = cursor.getString(0)!!
-    val recordJson = cursor.getString(1)!!
-
-    @OptIn(ApolloInternal::class)
-    val record = JsonRecordSerializer.deserialize(key, recordJson)
-    records += record
+    cursor.close()
   }
-  cursor.close()
-  return records
 }
 
 private fun LegacyRecord.toRecord(): Record = Record(
